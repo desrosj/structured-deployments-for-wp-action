@@ -88,7 +88,7 @@ secrets to a reusable workflow, so the caller does not need a `secrets:` key.
 | --- | --- |
 | `DEPLOY_SSH_KEY` | Private key loaded into the SSH agent |
 | `DEPLOY_USER` | SSH username |
-| `DEPLOY_HOST` | SSH host |
+| `DEPLOY_HOST` | SSH host. It must offer an ed25519 host key: each job trusts the key `ssh-keyscan -t ed25519` returns, then shares one SSH connection for all of its commands |
 | `DEPLOY_PLUGIN_PATH` | Parent `wp-content/plugins` directory. Each plugin is rsynced into `$DEPLOY_PLUGIN_PATH/<slug>/`. |
 | `DEPLOY_THEME_PATH` | Parent `wp-content/themes` directory. Each theme is rsynced into `$DEPLOY_THEME_PATH/<slug>/`. |
 | `DEPLOY_WP_PATH` | WordPress root, passed to WP-CLI as `--path` |
