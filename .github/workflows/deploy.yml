@@ -1,25 +1,9 @@
 name: Structured Deployment
 
-# Reusable workflow that deploys a WordPress site managed by
-# desrosj/structured-deployments-for-wp:
-#
-# 1. rsyncs every plugin and theme the manifest declares with
-#    `"source": "monorepo"` from the caller's `wp-content/` to the server,
-# 2. installs the `structured-deployments` plugin at the version the manifest
-#    pins, and
-# 3. runs `wp structured-deployments reconcile` against the manifest.
-#
-# Everything site-specific is read from the caller's deploy manifest, so the
-# manifest stays the single source of truth:
-#
-# - Which plugin and theme folders are rsynced: every `monorepo` entry in the
-#   merged `shared` + target-env `plugins` and `themes` maps.
-# - Which plugin is bootstrap-activated alongside `structured-deployments`:
-#   the manifest's top-level `site_plugin`, when set.
-# - Which secrets are forwarded to the reconciler: every `${VAR}` the manifest
-#   interpolates, plus every `token_env` it names.
-#
-# See README.md for how to call it, and the secrets it expects.
+# Deploys a WordPress site managed by desrosj/structured-deployments-for-wp:
+# rsyncs `monorepo` plugins and themes, installs the pinned reconciler, and
+# runs `wp structured-deployments reconcile`. Everything site-specific comes
+# from the caller's manifest. See README.md for usage and secrets.
 
 on:
   workflow_call:
@@ -47,16 +31,13 @@ on:
         type: string
         default: '.distignore'
 
-# The deploy secrets are GitHub Environment secrets. A caller cannot pass those
-# through `on.workflow_call.secrets` (its job has no `environment`), so they
-# are not declared here. Each job below that names `environment` reads them
-# from that environment directly.
+# Deploy secrets are Environment secrets, which a caller can't pass through
+# `workflow_call`, so each job reads them from its `environment` directly.
 
 permissions: {}
 
 jobs:
-  # Reads the manifest and works out what the other jobs need to do. This job
-  # has no environment and touches no secrets.
+  # Reads the manifest to plan the other jobs. Uses no secrets.
   plan:
     name: Plan deploy to ${{ inputs.target-env }}
     runs-on: ubuntu-24.04
@@ -88,9 +69,7 @@ jobs:
             exit 1
           fi
 
-          # Merge `shared` with the target env the way the reconciler does: env
-          # entries replace shared ones by key, and a bare `false` drops the key.
-          # Keep only the `monorepo` entries; those are what rsync delivers.
+          # Merge env over shared like the reconciler; keep `monorepo` entries.
           CODE=$(jq -c --arg env "$TARGET_ENV" '
             def merged($section): ((.shared[$section] // {}) + (.[$env][$section] // {}));
             def monorepo($section; $kind): merged($section)
@@ -100,8 +79,7 @@ jobs:
             monorepo("plugins"; "plugin") + monorepo("themes"; "theme")
           ' "$MANIFEST")
 
-          # Slugs are spliced into rsync destinations and remote wp-cli commands,
-          # so hold them to the same [a-z0-9-] shape the reconciler enforces.
+          # Slugs end up in remote commands, so require [a-z0-9-].
           while IFS=$'\t' read -r TYPE SLUG; do
             [ -z "$SLUG" ] && continue
             if ! [[ "$SLUG" =~ ^[a-z0-9-]+$ ]]; then
@@ -120,9 +98,7 @@ jobs:
             exit 1
           fi
 
-          # Every variable the reconciler reads from its environment: `${VAR}`
-          # references (it interpolates every string in the file, `_comment`
-          # included, with this same pattern) and `token_env` values.
+          # Variables the reconciler reads: every `${VAR}` and `token_env`.
           ENV_NAMES=$(jq -c '
             [ ( .. | strings | scan("\\$\\{([A-Z_][A-Z0-9_]*)\\}") | .[0] ),
               ( .. | objects | .token_env? | strings ) ]
@@ -178,10 +154,42 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
 
-      - name: Add host to known hosts
+      # Hosts that rate-limit new SSH connections reset them mid-handshake.
+      # Open one connection (with retries) and reuse it for every ssh and
+      # rsync in this job.
+      - name: Open shared SSH connection to the deploy host
         env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-        run: ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+        run: |
+          {
+            echo 'Host *'
+            echo '  ControlMaster auto'
+            echo '  ControlPath ~/.ssh/cm-%C'
+            echo '  ControlPersist 60m'
+            echo '  ServerAliveInterval 30'
+            echo '  ServerAliveCountMax 10'
+            echo '  ConnectTimeout 30'
+          } >> ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+          delays=(15 30 60 120)
+          for attempt in 1 2 3 4 5; do
+            if KEYS=$(ssh-keyscan -t ed25519 -T 30 -H "$DEPLOY_HOST" 2>/dev/null) && [ -n "$KEYS" ]; then
+              echo "$KEYS" >> ~/.ssh/known_hosts
+              if ssh "$DEPLOY_USER@$DEPLOY_HOST" true && ssh -O check "$DEPLOY_USER@$DEPLOY_HOST" 2>/dev/null; then
+                echo "Shared SSH connection open (attempt $attempt)."
+                exit 0
+              fi
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay=${delays[$((attempt - 1))]}
+              echo "::warning::Could not connect to the deploy host (attempt $attempt of 5). Retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          echo "::error::Could not open an SSH connection to the deploy host after 5 attempts."
+          exit 1
 
       - name: Deploy via rsync
         env:
@@ -203,8 +211,7 @@ jobs:
   reconcile-apply:
     name: Apply reconcile on ${{ inputs.target-env }}
     needs: [ 'plan', 'deploy-code' ]
-    # `deploy-code` is skipped when the manifest has no monorepo entries; the
-    # reconcile still has to run then, but never after a failed code deploy.
+    # Run when `deploy-code` succeeded or was skipped, never after it failed.
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.deploy-code.result) }}
     runs-on: ubuntu-24.04
     environment: ${{ inputs.environment }}
@@ -222,10 +229,42 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
 
-      - name: Add host to known hosts
+      # Hosts that rate-limit new SSH connections reset them mid-handshake.
+      # Open one connection (with retries) and reuse it for every ssh and
+      # rsync in this job.
+      - name: Open shared SSH connection to the deploy host
         env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-        run: ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+        run: |
+          {
+            echo 'Host *'
+            echo '  ControlMaster auto'
+            echo '  ControlPath ~/.ssh/cm-%C'
+            echo '  ControlPersist 60m'
+            echo '  ServerAliveInterval 30'
+            echo '  ServerAliveCountMax 10'
+            echo '  ConnectTimeout 30'
+          } >> ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+          delays=(15 30 60 120)
+          for attempt in 1 2 3 4 5; do
+            if KEYS=$(ssh-keyscan -t ed25519 -T 30 -H "$DEPLOY_HOST" 2>/dev/null) && [ -n "$KEYS" ]; then
+              echo "$KEYS" >> ~/.ssh/known_hosts
+              if ssh "$DEPLOY_USER@$DEPLOY_HOST" true && ssh -O check "$DEPLOY_USER@$DEPLOY_HOST" 2>/dev/null; then
+                echo "Shared SSH connection open (attempt $attempt)."
+                exit 0
+              fi
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay=${delays[$((attempt - 1))]}
+              echo "::warning::Could not connect to the deploy host (attempt $attempt of 5). Retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          echo "::error::Could not open an SSH connection to the deploy host after 5 attempts."
+          exit 1
 
       - name: Sync manifest
         env:
@@ -236,12 +275,8 @@ jobs:
         run: |
           rsync -az "$MANIFEST" "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_MANIFEST_PATH"
 
-      # The reconciler is provided by the structured-deployments plugin, so it
-      # has to be on the server at the version the manifest pins before the
-      # reconcile step can run. Install it here whenever it is missing or at a
-      # different version, reading the tag from the manifest so the pin has a
-      # single source of truth. The reconciler then sees a matching version and
-      # leaves it alone; it never has to replace its own files mid-run.
+      # Install the reconciler at the manifest's pinned tag if it isn't
+      # already, so it never has to replace itself mid-run.
       - name: Install the pinned structured-deployments plugin
         env:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -271,9 +306,7 @@ jobs:
 
           DOWNLOAD_DIR=$(mktemp -d)
           gh release download "$TAG" --repo "$REPO" --pattern "$ENTRY.zip" --dir "$DOWNLOAD_DIR"
-          # Stage the zip in ~/backup-tmp/ rather than /tmp. On a shared hosting
-          # account /tmp is often small and not ours to manage, so files are
-          # staged under the SSH user's home directory instead.
+          # Stage under $HOME: /tmp can be small or shared on hosted servers.
           REMOTE_ZIP_NAME="$ENTRY-$GITHUB_RUN_ID.zip"
           ssh "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p ~/backup-tmp"
           rsync -az "$DOWNLOAD_DIR/$ENTRY.zip" "$DEPLOY_USER@$DEPLOY_HOST:~/backup-tmp/$REMOTE_ZIP_NAME"
@@ -302,10 +335,8 @@ jobs:
           TARGET_ENV: ${{ inputs.target-env }}
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
           ENV_NAMES: ${{ needs.plan.outputs.env-names }}
-          # The variables the manifest needs are only known at run time, so the
-          # whole secrets context is handed to this step and filtered down to
-          # exactly the names the plan job read from the manifest. Every value
-          # stays masked in the log.
+          # Secret names come from the manifest at run time, so pass all
+          # secrets and forward only those the plan job found. Values stay masked.
           SECRETS_JSON: ${{ toJSON(secrets) }} # zizmor: ignore[overprovisioned-secrets]
         run: |
           FORWARD=()
@@ -321,10 +352,7 @@ jobs:
           done < <(jq -r '.[]' <<< "$ENV_NAMES")
           unset SECRETS_JSON
           if [ "${#MISSING[@]}" -gt 0 ]; then
-            # The manifest parser interpolates the whole file before it picks
-            # the target env's section, so a variable referenced only by
-            # another env still fails this one. Stop here with a clearer
-            # message than the reconciler's.
+            # The parser interpolates every env's section, so all are required.
             echo "::error::The manifest references these variables, but the $DEPLOY_ENVIRONMENT environment has no secret for them: ${MISSING[*]}"
             exit 1
           fi
@@ -333,12 +361,8 @@ jobs:
           MANIFEST_Q=$(printf '%q' "$DEPLOY_MANIFEST_PATH")
           WP_PATH_Q=$(printf '%q' "$DEPLOY_WP_PATH")
           OUTPUT_FILE=$(mktemp)
-          # Stream to the live job log via `tee` (rather than capturing into a
-          # variable) so reconcile progress is visible as it happens, while
-          # still saving a copy to fold into the step summary below. Disable
-          # errexit around the pipeline so a failing ssh doesn't abort the
-          # script before the summary is written; PIPESTATUS[0] recovers ssh's
-          # real exit code (tee itself doesn't fail here).
+          # Stream the log live and keep a copy for the summary; keep ssh's
+          # exit code through the pipe.
           set +e
           # shellcheck disable=SC2029
           ssh "$DEPLOY_USER@$DEPLOY_HOST" \
